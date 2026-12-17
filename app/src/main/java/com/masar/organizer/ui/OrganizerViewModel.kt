@@ -164,7 +164,7 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
     private val _manualOverrides = MutableStateFlow<Map<String, String>>(emptyMap())
 
     private var scanner: FileScanner? = null
-    private var cancelCompressionFn: (() -> Unit)? = null
+    private val activeCompressionCancellers = mutableMapOf<String, () -> Unit>()
 
     fun clearStatusMessage() {
         _statusMessage.value = null
@@ -421,29 +421,25 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun startVideoCompression() {
-        if (_isCompressing.value) return
         if (_queue.value.none { it.state == JobState.PENDING || it.state == JobState.FAILED }) return
-        // Failed jobs are retried
         _queue.value = _queue.value.map {
-            if (it.state == JobState.FAILED) it.copy(state = JobState.PENDING, error = null) else it
+            if (it.state == JobState.FAILED) it.copy(state = JobState.PENDING, error = null, noteKey = null) else it
         }
         _isCompressing.value = true
-        runNextJob()
+
+        val pendingJobs = _queue.value.filter { it.state == JobState.PENDING }
+        // Run up to 3 videos concurrently
+        val concurrentLimit = 3
+        pendingJobs.take(concurrentLimit).forEach { job ->
+            startSingleVideoJob(job)
+        }
     }
 
-    private fun runNextJob() {
-        val job = _queue.value.firstOrNull { it.state == JobState.PENDING }
-        if (job == null) {
-            _isCompressing.value = false
-            _compressionProgress.value = 0
-            cancelCompressionFn = null
-            return
-        }
+    private fun startSingleVideoJob(job: VideoJob) {
         updateJob(job.id) { it.copy(state = JobState.RUNNING) }
-        _compressionProgress.value = 0
         val sourceFile = job.sourcePath?.let { File(it) }
 
-        cancelCompressionFn = VideoCompressor.compress(
+        val cancelFn = VideoCompressor.compress(
             context = appContext,
             inputUri = job.uri,
             inputName = job.name,
@@ -451,13 +447,21 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
             removeAudio = _removeAudio.value,
             sourceDir = sourceFile?.parentFile,
             location = _outputLocation.value,
-            onProgress = { pct -> _compressionProgress.value = pct },
-            onSuccess = { res -> finishJob(job, sourceFile, res) },
+            onProgress = { pct ->
+                // Keep global progress as an average or latest, or let UI display per-job
+                _compressionProgress.value = pct
+            },
+            onSuccess = { res ->
+                activeCompressionCancellers.remove(job.id)
+                finishJob(job, sourceFile, res)
+            },
             onError = { err ->
+                activeCompressionCancellers.remove(job.id)
                 updateJob(job.id) { it.copy(state = JobState.FAILED, error = err) }
-                runNextJob()
+                checkQueueCompletionOrStartNext()
             }
         )
+        activeCompressionCancellers[job.id] = cancelFn
     }
 
     private fun finishJob(job: VideoJob, sourceFile: File?, res: VideoCompressionResult) {
@@ -468,14 +472,12 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
                 var movedTo: String? = null
                 var note: String? = null
                 if (!smaller) {
-                    // Compression did not help: keep the original, drop the useless output.
                     runCatching { File(res.outputPath).delete() }
                     note = "NOT_SMALLER"
                 } else if (action == AfterCompressAction.MOVE_ORIGINAL_TO_TRASH) {
                     if (sourceFile == null) {
                         note = "NO_PATH"
                     } else {
-                        // Only move the original after the compressed file is confirmed on disk.
                         val out = File(res.outputPath)
                         if (out.exists() && out.length() > 0L) {
                             movedTo = ActionExecutor.moveToTrash(sourceFile, trashFolder)?.path
@@ -496,13 +498,25 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
                     noteKey = outcome.second
                 )
             }
-            runNextJob()
+            checkQueueCompletionOrStartNext()
+        }
+    }
+
+    private fun checkQueueCompletionOrStartNext() {
+        val runningCount = _queue.value.count { it.state == JobState.RUNNING }
+        val nextPending = _queue.value.firstOrNull { it.state == JobState.PENDING }
+
+        if (nextPending != null && runningCount < 3) {
+            startSingleVideoJob(nextPending)
+        } else if (runningCount == 0) {
+            _isCompressing.value = false
+            _compressionProgress.value = 0
         }
     }
 
     fun cancelVideoCompression() {
-        cancelCompressionFn?.invoke()
-        cancelCompressionFn = null
+        activeCompressionCancellers.values.forEach { cancel -> runCatching { cancel() } }
+        activeCompressionCancellers.clear()
         _isCompressing.value = false
         _compressionProgress.value = 0
         _queue.value = _queue.value.map {

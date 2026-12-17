@@ -132,88 +132,101 @@ object VideoCompressor {
         var cancelled = false
         var activeTransformer: Transformer? = null
 
-        mainHandler.post {
-            if (cancelled) return@post
+        val startRunnable = Runnable {
+            if (cancelled) return@Runnable
 
-            val videoSettings = VideoEncoderSettings.Builder()
-                .setBitrate(preset.videoBitrateBps)
-                .build()
+            runCatching {
+                val videoSettings = VideoEncoderSettings.Builder()
+                    .setBitrate(preset.videoBitrateBps)
+                    .build()
 
-            val encoderFactory = DefaultEncoderFactory.Builder(context)
-                .setRequestedVideoEncoderSettings(videoSettings)
-                .setEnableFallback(true)
-                .build()
+                val encoderFactory = DefaultEncoderFactory.Builder(context)
+                    .setRequestedVideoEncoderSettings(videoSettings)
+                    .setEnableFallback(true)
+                    .build()
 
-            val transformer = Transformer.Builder(context)
-                .setVideoMimeType(MimeTypes.VIDEO_H264)
-                .setAudioMimeType(MimeTypes.AUDIO_AAC)
-                .setEncoderFactory(encoderFactory)
-                .addListener(object : Transformer.Listener {
-                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                        if (cancelled) return
-                        registerInMediaStore(context, outputFile)
-                        val compressedBytes = outputFile.length()
-                        val saved = if (origBytes > 0L) {
-                            (((origBytes - compressedBytes).toDouble() / origBytes.toDouble()) * 100.0)
-                                .toInt()
-                                .coerceIn(0, 99)
-                        } else 0
-                        onProgress(100)
-                        onSuccess(
-                            VideoCompressionResult(
-                                outputPath = outputFile.absolutePath,
-                                originalBytes = origBytes,
-                                compressedBytes = compressedBytes,
-                                savedPercent = saved,
-                                durationMs = System.currentTimeMillis() - startedAt
+                val transformer = Transformer.Builder(context)
+                    .setVideoMimeType(MimeTypes.VIDEO_H264)
+                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                    .setEncoderFactory(encoderFactory)
+                    .addListener(object : Transformer.Listener {
+                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                            if (cancelled) return
+                            registerInMediaStore(context, outputFile)
+                            val compressedBytes = outputFile.length()
+                            val saved = if (origBytes > 0L) {
+                                (((origBytes - compressedBytes).toDouble() / origBytes.toDouble()) * 100.0)
+                                    .toInt()
+                                    .coerceIn(0, 99)
+                            } else 0
+                            onProgress(100)
+                            onSuccess(
+                                VideoCompressionResult(
+                                    outputPath = outputFile.absolutePath,
+                                    originalBytes = origBytes,
+                                    compressedBytes = compressedBytes,
+                                    savedPercent = saved,
+                                    durationMs = System.currentTimeMillis() - startedAt
+                                )
                             )
-                        )
-                    }
+                        }
 
-                    override fun onError(
-                        composition: Composition,
-                        exportResult: ExportResult,
-                        exportException: ExportException
-                    ) {
+                        override fun onError(
+                            composition: Composition,
+                            exportResult: ExportResult,
+                            exportException: ExportException
+                        ) {
+                            if (cancelled) return
+                            outputFile.delete()
+                            onError(exportException.localizedMessage ?: "Video compression failed")
+                        }
+                    })
+                    .build()
+
+                activeTransformer = transformer
+
+                val videoEffects = if (preset.targetHeight > 0) {
+                    listOf(Presentation.createForHeight(preset.targetHeight))
+                } else {
+                    emptyList()
+                }
+
+                val editedItemBuilder = EditedMediaItem.Builder(MediaItem.fromUri(inputUri))
+                    .setRemoveAudio(removeAudio)
+                    .setEffects(Effects(emptyList(), videoEffects))
+
+                val composition = Composition.Builder(
+                    EditedMediaItemSequence(editedItemBuilder.build())
+                ).build()
+
+                transformer.start(composition, outputFile.absolutePath)
+
+                val holder = ProgressHolder()
+                val pollRunnable = object : Runnable {
+                    override fun run() {
                         if (cancelled) return
-                        outputFile.delete()
-                        onError(exportException.localizedMessage ?: "Video compression failed")
-                    }
-                })
-                .build()
-
-            activeTransformer = transformer
-
-            val videoEffects = if (preset.targetHeight > 0) {
-                listOf(Presentation.createForHeight(preset.targetHeight))
-            } else {
-                emptyList()
-            }
-
-            val editedItemBuilder = EditedMediaItem.Builder(MediaItem.fromUri(inputUri))
-                .setRemoveAudio(removeAudio)
-                .setEffects(Effects(emptyList(), videoEffects))
-
-            val composition = Composition.Builder(
-                EditedMediaItemSequence(editedItemBuilder.build())
-            ).build()
-
-            transformer.start(composition, outputFile.absolutePath)
-
-            val holder = ProgressHolder()
-            val pollRunnable = object : Runnable {
-                override fun run() {
-                    if (cancelled) return
-                    val state = transformer.getProgress(holder)
-                    if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                        onProgress(holder.progress.coerceIn(0, 99))
-                    }
-                    if (state != Transformer.PROGRESS_STATE_NOT_STARTED) {
-                        mainHandler.postDelayed(this, 300)
+                        val state = runCatching { transformer.getProgress(holder) }.getOrDefault(Transformer.PROGRESS_STATE_NOT_STARTED)
+                        if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                            onProgress(holder.progress.coerceIn(0, 99))
+                        }
+                        if (state != Transformer.PROGRESS_STATE_NOT_STARTED) {
+                            mainHandler.postDelayed(this, 300)
+                        }
                     }
                 }
+                mainHandler.postDelayed(pollRunnable, 300)
+            }.onFailure { e ->
+                if (!cancelled) {
+                    outputFile.delete()
+                    onError(e.localizedMessage ?: "Failed to initialize video compressor")
+                }
             }
-            mainHandler.postDelayed(pollRunnable, 300)
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            startRunnable.run()
+        } else {
+            mainHandler.post(startRunnable)
         }
 
         return {
